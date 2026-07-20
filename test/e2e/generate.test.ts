@@ -1,7 +1,10 @@
 import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { brotliDecompress, gunzip } from 'node:zlib'
 import { createResolver } from '@nuxt/kit'
-import { $fetch, setup, useTestContext } from '@nuxt/test-utils'
+import { setup, useTestContext } from '@nuxt/test-utils'
 import { describe, expect, it } from 'vitest'
 
 const { resolve } = createResolver(import.meta.url)
@@ -9,8 +12,34 @@ const fixtureRoot = resolve('../fixtures/basic')
 
 const RE_MD_H1 = /^# /
 const RE_MD_PAGES_HEADING = /## (Prerendered )?Pages/
-const RE_MD_SOURCE_URL = /Source: https?:\/\//
+const RE_MD_SOURCE_URL = /- \*\*Source:\*\* https?:\/\//
 const RE_MD_H1_M = /^# /m
+const RE_LLMS_LINK = /^- \[[^\]]+\]\([^)]+\)(?:: .*)?$/
+const brotliDecompressAsync = promisify(brotliDecompress)
+const gunzipAsync = promisify(gunzip)
+
+function expectStrictFileListSections(markdown: string) {
+  let section: string | undefined
+  let linkCount = 0
+  const expectSectionLinks = () => {
+    if (section)
+      expect(linkCount, `${section} must contain at least one file-list link`).toBeGreaterThan(0)
+  }
+
+  for (const line of markdown.split('\n')) {
+    if (line.startsWith('## ')) {
+      expectSectionLinks()
+      section = line
+      linkCount = 0
+      continue
+    }
+    if (section && line.trim()) {
+      expect(line, `Invalid entry beneath ${section}`).toMatch(RE_LLMS_LINK)
+      linkCount++
+    }
+  }
+  expectSectionLinks()
+}
 
 function getPublicDir() {
   const buildDir = useTestContext().nuxt?.options.buildDir
@@ -19,17 +48,46 @@ function getPublicDir() {
   return join(buildDir, 'output/public')
 }
 
+async function $fetch(pathname: string, _options?: { responseType?: string }): Promise<string> {
+  return readFile(join(getPublicDir(), pathname.replace(/^\//, '')), 'utf-8')
+}
+
 describe('nuxt generate (static build)', async () => {
   await setup({
     rootDir: fixtureRoot,
     build: true,
-    server: true,
+    server: false,
     nuxtConfig: {
+      app: {
+        baseURL: '/docs/',
+      },
+      aiReady: {
+        llmsTxt: {
+          markdownLinks: true,
+        },
+      },
+      sitemap: {
+        urls: ['/guide.html', '/legacy/', '/missing/', '/docs/ignored/', '/docs/published/'],
+      },
       nitro: {
+        ignore: ['**/ignored.md'],
+        compressPublicAssets: {
+          brotli: true,
+          gzip: true,
+        },
+        static: true,
         prerender: {
           crawlLinks: true,
           routes: ['/', '/about/', '/docs/getting-started', '/docs/api', '/render-count'],
           failOnError: false,
+        },
+      },
+      hooks: {
+        'nitro:init': (nitro) => {
+          nitro.hooks.hook('prerender:generate', (route) => {
+            if (route.route === '/docs/api.md')
+              route.skip = true
+          })
         },
       },
     },
@@ -52,9 +110,47 @@ describe('nuxt generate (static build)', async () => {
     it('includes page routes with descriptions', async () => {
       const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
 
-      // Pages listed as "- [Title](/route): description"
-      expect(llmsTxt).toMatch(/- \[[^\]]+\]\(\/\): /)
-      expect(llmsTxt).toMatch(/- \[[^\]]+\]\(\/about\): /)
+      // Pages link directly to their clean Markdown representations.
+      expect(llmsTxt).toMatch(/- \[[^\]]+\]\(\/docs\/index\.md\): /)
+      expect(llmsTxt).toMatch(/- \[[^\]]+\]\(\/docs\/about\.md\): /)
+      expect(llmsTxt).toContain('(/docs/docs/getting-started)')
+      expect(llmsTxt).not.toContain('(/docs/getting-started.md)')
+      expect(llmsTxt.match(/\]\(\/docs\/about\.md\)/g)).toHaveLength(1)
+    })
+
+    it('keeps the canonical URL for file-like pages without Markdown twins', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expect(llmsTxt).toContain('](/docs/guide.html)')
+      expect(llmsTxt).not.toContain('/guide.html.md')
+    })
+
+    it('keeps canonical directory URLs when no Markdown file was generated', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expect(llmsTxt).toContain('](/docs/legacy)')
+      expect(llmsTxt).not.toContain('/legacy.md')
+    })
+
+    it('links copied public Markdown files that exist in the final output', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expect(llmsTxt).toContain('(/docs/docs/published.md)')
+    })
+
+    it('does not link public Markdown files excluded by Nitro', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expect(llmsTxt).toContain('(/docs/docs/ignored)')
+      expect(llmsTxt).not.toContain('/docs/docs/ignored.md')
+    })
+
+    it('keeps canonical URLs for Markdown routes skipped before disk write', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expect(llmsTxt).toContain('(/docs/docs/api)')
+      expect(llmsTxt).not.toContain('(/docs/api)')
+      expect(llmsTxt).not.toContain('/docs/api.md')
     })
 
     it('includes page descriptions', async () => {
@@ -70,6 +166,24 @@ describe('nuxt generate (static build)', async () => {
       expect(llmsTxt).toContain('## LLM Resources')
       expect(llmsTxt).toContain('llms-full.txt')
     })
+
+    it('contains only file-list links beneath H2 sections', async () => {
+      const llmsTxt = await $fetch('/llms.txt', { responseType: 'text' })
+
+      expectStrictFileListSections(llmsTxt)
+    })
+
+    it('precompresses the final llms.txt contents', async () => {
+      const publicDir = getPublicDir()
+      const [plain, gzip, brotli] = await Promise.all([
+        readFile(join(publicDir, 'llms.txt')),
+        readFile(join(publicDir, 'llms.txt.gz')),
+        readFile(join(publicDir, 'llms.txt.br')),
+      ])
+
+      await expect(gunzipAsync(gzip)).resolves.toEqual(plain)
+      await expect(brotliDecompressAsync(brotli)).resolves.toEqual(plain)
+    })
   })
 
   describe('llms-full.txt format', () => {
@@ -79,11 +193,10 @@ describe('nuxt generate (static build)', async () => {
       // Header
       expect(llmsFullTxt).toMatch(RE_MD_H1)
 
-      // Pages section
-      expect(llmsFullTxt).toContain('## Pages')
-
-      // Individual page headings (h3)
-      expect(llmsFullTxt).toContain('### ')
+      // Independent page boundary and metadata
+      expect(llmsFullTxt).toContain('\n---\n\n- **Page:** ')
+      expect(llmsFullTxt).toContain('- **Source:** ')
+      expect(llmsFullTxt).not.toContain('## Pages')
     })
 
     it('includes page source URLs', async () => {
@@ -151,6 +264,35 @@ describe('nuxt generate (static build)', async () => {
       expect(existsSync(join(publicDir, 'about/index.html'))).toBe(true)
       expect(existsSync(join(publicDir, 'about/index.md'))).toBe(false)
     })
+
+    it('does not generate Markdown twins for file-like page routes', () => {
+      const publicDir = getPublicDir()
+      expect(existsSync(join(publicDir, 'guide.html'))).toBe(true)
+      expect(existsSync(join(publicDir, 'guide.html.md'))).toBe(false)
+    })
+
+    it('does not generate Markdown twins for sitemap-only public directories', () => {
+      const publicDir = getPublicDir()
+      expect(existsSync(join(publicDir, 'legacy/index.html'))).toBe(true)
+      expect(existsSync(join(publicDir, 'legacy.md'))).toBe(false)
+    })
+
+    it('retains copied public Markdown files', () => {
+      const publicDir = getPublicDir()
+      expect(existsSync(join(publicDir, 'published/index.html'))).toBe(true)
+      expect(existsSync(join(publicDir, 'published.md'))).toBe(true)
+    })
+
+    it('excludes Nitro-ignored public Markdown files', () => {
+      const publicDir = getPublicDir()
+      expect(existsSync(join(publicDir, 'docs/ignored/index.html'))).toBe(true)
+      expect(existsSync(join(publicDir, 'docs/ignored.md'))).toBe(false)
+    })
+
+    it('does not advertise skipped Markdown twins as generated files', () => {
+      const publicDir = getPublicDir()
+      expect(existsSync(join(publicDir, 'docs/api.md'))).toBe(false)
+    })
   })
 
   describe('single render per page', () => {
@@ -177,7 +319,26 @@ describe('nuxt generate (static build)', async () => {
       const llmsFullTxt = await $fetch('/llms-full.txt', { responseType: 'text' })
 
       // Error pages should not be in the full content
-      expect(llmsFullTxt).not.toContain('Source: https://example.com/missing')
+      expect(llmsFullTxt).not.toContain('- **Source:** https://example.com/missing')
+    })
+
+    it('stores error routes as logical page routes', async () => {
+      const pageData = JSON.parse(await $fetch('/__ai-ready/pages.json')) as { errorRoutes: string[] }
+
+      expect(pageData.errorRoutes).toEqual(expect.arrayContaining([
+        '/api',
+        '/getting-started',
+        '/missing',
+        '/docs/foo/bar',
+      ]))
+      for (const deployedOrMarkdownRoute of [
+        '/api.md',
+        '/getting-started.md',
+        '/docs/missing',
+        '/docs/docs/foo/bar',
+      ]) {
+        expect(pageData.errorRoutes).not.toContain(deployedOrMarkdownRoute)
+      }
     })
   })
 })

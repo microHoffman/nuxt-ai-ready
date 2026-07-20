@@ -3,43 +3,52 @@ import type { PageEntry } from './server/db/queries'
 import type { RuntimeI18nConfig } from './server/utils/i18n'
 import type { LlmsTxtConfig } from './types'
 import { useRuntimeConfig } from 'nitropack/runtime'
+import { isPathFile } from 'nuxt-site-config/urls'
+import { joinURL, withoutBase } from 'ufo'
 import { getSiteConfig } from '#site-config/server/composables/getSiteConfig'
-import { normalizeLlmsTxtConfig } from './llms-txt-format'
+import { formatAvailableLanguagesSection, formatLlmsTxtPageLink, normalizeLlmsTxtConfig } from './llms-txt-format'
+import { toMarkdownPath } from './markdown-path'
 import { queryPages } from './server/db/queries'
 import { logger } from './server/logger'
-import { localePath, resolveLocaleFromRoute } from './server/utils/i18n'
+import { resolveLocaleFromRoute } from './server/utils/i18n'
 import { fetchSitemapUrls } from './server/utils/sitemap'
 
 export { normalizeLlmsTxtConfig }
 
 interface PageItem {
   pathname: string
+  href?: string
   title?: string
   description?: string
   locale?: string
 }
 
-/**
- * Build the "Available Languages" section per the Anthropic docs precedent
- * (see platform.claude.com/docs/llms.txt). Lists every configured locale with
- * its page count and URL prefix. The default locale is annotated to indicate
- * its content is inlined below; other locales reference their site path.
- */
-function formatAvailableLanguagesSection(i18n: RuntimeI18nConfig, pageCounts: Map<string, number>): string[] {
-  const lines: string[] = ['## Available Languages on Website', '']
-  for (const locale of i18n.locales) {
-    const isDefault = locale.code === i18n.defaultLocale
-    const prefix = localePath('/', locale.code, i18n)
-    const count = pageCounts.get(locale.code) ?? 0
-    const display = locale.nativeName
-      ? `${locale.nativeName} (${locale.code})`
-      : locale.name
-        ? `${locale.name} (${locale.code})`
-        : locale.code
-    const suffix = isDefault ? 'Content included below' : 'Visit website for content'
-    lines.push(`- ${display} - ${count} pages - ${prefix} - ${suffix}`)
+function hasRuntimeMarkdownHandler(pathname: string): boolean {
+  return !pathname.startsWith('/api')
+    && !pathname.startsWith('/_')
+    && !pathname.startsWith('/@')
+    && !isPathFile(pathname)
+}
+
+interface MarkdownLinkAvailability {
+  runtimeMarkdownAvailable: boolean
+  paths: Set<string>
+}
+
+async function findMarkdownLinkAvailability(): Promise<MarkdownLinkAvailability> {
+  if (!import.meta.prerender) {
+    return {
+      runtimeMarkdownAvailable: true,
+      paths: new Set(),
+    }
   }
-  return lines
+
+  const { readMarkdownLinkAvailabilityFromFilesystem } = await import('#ai-ready-virtual/read-page-data.mjs')
+  const availability = await readMarkdownLinkAvailabilityFromFilesystem()
+  return {
+    runtimeMarkdownAvailable: availability.runtimeMarkdownAvailable,
+    paths: new Set(availability.paths),
+  }
 }
 
 /**
@@ -174,12 +183,8 @@ function formatPagesWithGroups(pages: PageItem[]): string[] {
 
     urlsInCurrentGroup++
 
-    // Format page line
-    const descText = page.description ? `: ${page.description.substring(0, 160)}${page.description.length > 160 ? '...' : ''}` : ''
-    if (page.title && page.title !== page.pathname)
-      lines.push(`- [${page.title}](${page.pathname})${descText}`)
-    else
-      lines.push(`- ${page.pathname}${descText}`)
+    // Every file-list entry links directly to the clean Markdown representation.
+    lines.push(formatLlmsTxtPageLink(page))
   }
 
   return lines
@@ -192,6 +197,7 @@ export async function buildLlmsTxt(event: H3Event) {
   const siteConfig = getSiteConfig(event)
   const llmsTxtConfig = aiReadyConfig.llmsTxt as LlmsTxtConfig
   const i18n = aiReadyConfig.i18n as RuntimeI18nConfig | null | undefined
+  const baseURL = runtimeConfig.app.baseURL
 
   const parts: string[] = []
 
@@ -207,7 +213,10 @@ export async function buildLlmsTxt(event: H3Event) {
   parts.push('')
 
   // Add sitemap and robots.txt to the first section (LLM Resources)
-  const sections = llmsTxtConfig.sections ? [...llmsTxtConfig.sections] : []
+  const sections = llmsTxtConfig.sections?.map(section => ({
+    ...section,
+    links: section.links?.map(link => ({ ...link })),
+  })) ?? []
   if (sections[0]?.links) {
     if (sitemapConfig?.sitemaps) {
       const sitemapRoutes = Object.values(sitemapConfig.sitemaps).map(s => s.sitemapName)
@@ -245,15 +254,31 @@ export async function buildLlmsTxt(event: H3Event) {
     )
   }
   const urls = await urlsPromise
+  const sitemapPaths = urls.map(url => withoutBase(
+    url.loc.startsWith('/') ? url.loc : new URL(url.loc).pathname,
+    baseURL,
+  ))
+  const sitemapPathSet = new Set(sitemapPaths)
+  // Older persistent rows stored deployed paths. Strip the base only when the
+  // sitemap confirms the corresponding logical route, preserving real /base/* routes.
+  const normalizePersistedPath = (route: string): string => {
+    if (sitemapPathSet.has(route))
+      return route
+    const logicalRoute = withoutBase(route, baseURL)
+    return sitemapPathSet.has(logicalRoute) ? logicalRoute : route
+  }
 
   // Build prerendered list and track seen/error paths
   const seenPaths = new Set<string>()
-  const errorSet = new Set(errorPages.map(p => p.route))
+  const errorSet = new Set(errorPages.map(p => normalizePersistedPath(p.route)))
   const prerendered: PageItem[] = []
 
   for (const page of pages) {
-    seenPaths.add(page.route)
-    prerendered.push({ pathname: page.route, title: page.title, description: page.description, locale: page.locale })
+    const pathname = normalizePersistedPath(page.route)
+    if (seenPaths.has(pathname))
+      continue
+    seenPaths.add(pathname)
+    prerendered.push({ pathname, title: page.title, description: page.description, locale: page.locale })
   }
 
   const devModeHint = import.meta.dev && prerendered.length === 0 ? ' (dev mode - run `nuxi generate` for page titles)' : ''
@@ -261,15 +286,30 @@ export async function buildLlmsTxt(event: H3Event) {
   // Collect SSR pages from sitemap that weren't prerendered
   // Filter out error routes detected during prerender
   const other: PageItem[] = []
-  for (const url of urls) {
-    // Avoid URL parsing when possible - most sitemaps have relative paths
-    const pathname = url.loc.startsWith('/') ? url.loc : new URL(url.loc).pathname
+  for (const pathname of sitemapPaths) {
     if (!seenPaths.has(pathname) && !errorSet.has(pathname)) {
       const locale = i18n ? resolveLocaleFromRoute(pathname, i18n).locale : undefined
       other.push({ pathname, locale })
       seenPaths.add(pathname)
     }
   }
+
+  let resolvePageHref = (pathname: string): string => joinURL(baseURL, pathname)
+  if (llmsTxtConfig.markdownLinks) {
+    const markdownLinkAvailability = await findMarkdownLinkAvailability()
+    resolvePageHref = (pathname: string): string => {
+      const deployedPathname = joinURL(baseURL, pathname)
+      const markdownPath = joinURL(baseURL, toMarkdownPath(pathname))
+      if (markdownLinkAvailability.paths.has(markdownPath)
+        || (markdownLinkAvailability.runtimeMarkdownAvailable && hasRuntimeMarkdownHandler(pathname))) {
+        return markdownPath
+      }
+      return deployedPathname
+    }
+  }
+
+  for (const page of [...prerendered, ...other])
+    page.href = resolvePageHref(page.pathname)
 
   // i18n: filter to default-locale pages, then emit Available Languages header
   if (i18n) {
@@ -279,7 +319,7 @@ export async function buildLlmsTxt(event: H3Event) {
       const code = p.locale || resolveLocaleFromRoute(p.pathname, i18n).locale
       pageCounts.set(code, (pageCounts.get(code) ?? 0) + 1)
     }
-    parts.push(...formatAvailableLanguagesSection(i18n, pageCounts))
+    parts.push(...formatAvailableLanguagesSection(i18n, pageCounts, resolvePageHref))
     parts.push('')
   }
 

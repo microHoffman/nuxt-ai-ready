@@ -4,12 +4,12 @@ import type { DatabaseAdapter } from './runtime/server/db/shared'
 import type { BuildMeta, BuildMetaChanges } from './runtime/server/utils/indexnow-shared'
 import type { SiteInfo } from './runtime/server/utils/llms-full'
 import type { LlmsTxtConfig, ModuleOptions } from './runtime/types'
-import { appendFile, mkdir, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { useNuxt } from '@nuxt/kit'
+import { appendFile, mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, resolve } from 'node:path'
+import { resolveFiles, useNuxt } from '@nuxt/kit'
 import { parseSitemapXml } from '@nuxtjs/sitemap/utils'
 import { colorize } from 'consola/utils'
-import { withBase } from 'ufo'
+import { joinURL, withBase, withLeadingSlash, withoutBase } from 'ufo'
 import { logger } from './logger'
 import { toMarkdownPath } from './runtime/markdown-path'
 import { computeContentHash, exportDbDump, initSchema, insertPage, queryAllPages } from './runtime/server/db/shared'
@@ -22,6 +22,10 @@ const PRERENDER_PAGE_TIMEOUT = 30000 // 30s per-page timeout for prerender self-
 const RE_HTML_MD_EXT = /\.(html|md)$/
 const RE_INDEX_SUFFIX = /\/index$/
 const RE_MD_EXT = /\.md$/
+const RE_NEGATED_GLOB = /^(!?)(.*)$/
+const RE_PARENT_DIR_GLOB = /!?\.\.\//
+
+export const MARKDOWN_LINK_AVAILABILITY_FILE = 'markdown-link-availability.json'
 
 export interface ParsedMarkdownResult {
   markdown: string
@@ -159,6 +163,57 @@ function createCrawlerState(
   }
 }
 
+interface PublicAssetSource {
+  dir: string
+  baseURL?: string
+}
+
+async function findOutputMarkdownPaths(
+  publicDir: string,
+  baseURL: string,
+  srcDir: string,
+  ignoredPaths: string[],
+  publicAssets: PublicAssetSource[],
+): Promise<string[]> {
+  const paths = new Set<string>()
+
+  async function visit(directory: string, urlBase: string, relativeDirectory = ''): Promise<void> {
+    const entries = await readdir(directory, { withFileTypes: true })
+    await Promise.all(entries.map(async (entry) => {
+      const relativePath = join(relativeDirectory, entry.name)
+      if (entry.isDirectory()) {
+        await visit(join(directory, entry.name), urlBase, relativePath)
+      }
+      else if (entry.isFile() && entry.name.endsWith('.md')) {
+        const urlPath = joinURL(urlBase, relativePath.replaceAll('\\', '/'))
+        paths.add(joinURL(baseURL, urlPath))
+      }
+    }))
+  }
+
+  await visit(publicDir, '/')
+  for (const asset of publicAssets) {
+    // Source assets are not always copied yet at this hook; mirror Nitro's
+    // ignore-to-include pattern conversion so only deployable files are listed.
+    const patterns = [
+      '**/*.md',
+      ...ignoredPaths.map((ignoredPath) => {
+        const [, negated = '', pattern = ''] = ignoredPath.match(RE_NEGATED_GLOB) || []
+        const assetPattern = pattern.startsWith('*')
+          ? pattern
+          : relative(asset.dir, resolve(srcDir, pattern)).replaceAll('\\', '/')
+        return `${negated ? '' : '!'}${assetPattern}`
+      }).filter(pattern => !RE_PARENT_DIR_GLOB.test(pattern)),
+    ]
+    const files = await resolveFiles(asset.dir, patterns)
+    for (const file of files) {
+      const urlPath = joinURL(asset.baseURL || '/', relative(asset.dir, file).replaceAll('\\', '/'))
+      paths.add(joinURL(baseURL, urlPath))
+    }
+  }
+  return [...paths].sort()
+}
+
 async function initCrawler(state: CrawlerState): Promise<void> {
   if (state.initialized)
     return
@@ -273,7 +328,7 @@ async function processSitemapEntry(
   const loc = typeof entry === 'string' ? entry : entry.loc
   const lastmod = typeof entry === 'string' ? undefined : entry.lastmod
   // Handle both absolute URLs and relative paths
-  const route = loc.startsWith('http') ? new URL(loc).pathname : loc
+  const route = withoutBase(loc.startsWith('http') ? new URL(loc).pathname : loc, nitro.options.baseURL)
 
   // Skip internal/special files (e.g., _headers, _redirects)
   if (route.split('/').some(segment => segment.startsWith('_'))) {
@@ -285,7 +340,7 @@ async function processSitemapEntry(
   }
 
   const mdRoute = toMarkdownPath(route)
-  const mdUrl = withBase(mdRoute, nitro.options.baseURL)
+  const mdUrl = joinURL(nitro.options.baseURL, mdRoute)
   logger.debug(`Fetching markdown for ${route} → ${mdUrl}`)
 
   // Error pages are filtered by prerender middleware (returns 404 for __NUXT_ERROR__ pages)
@@ -469,7 +524,13 @@ export function setupPrerenderHandler(
     nitro.hooks.hook('prerender:generate', async (route) => {
       // Track error routes for filtering in llms.txt
       if (route.error) {
-        const pageRoute = route.route.replace(RE_HTML_MD_EXT, '').replace(RE_INDEX_SUFFIX, '') || '/'
+        // Nitro file names are relative to the public output and already have
+        // app.baseURL removed, unlike crawled route names which may be deployed.
+        const routePath = route.fileName || route.route
+        const pageRoute = withLeadingSlash(routePath)
+          .replace(RE_HTML_MD_EXT, '')
+          .replace(RE_INDEX_SUFFIX, '')
+          .replace(RE_HTML_MD_EXT, '') || '/'
         state.errorRoutes.add(pageRoute)
         logger.debug(`Detected error page: ${pageRoute}`)
         return
@@ -498,7 +559,7 @@ export function setupPrerenderHandler(
       state.totalProcessingTime += Date.now() - pageStartTime
     })
 
-    async function writeLlmsFiles() {
+    async function writeBuildData() {
       // Insert error routes into database
       if (state.db && state.errorRoutes.size > 0) {
         for (const route of state.errorRoutes) {
@@ -608,6 +669,25 @@ export function setupPrerenderHandler(
           await submitIndexNow(changed, added, state.siteInfo.url, state.indexNow)
         }
       }
+    }
+
+    async function writeLlmsFiles() {
+      // Make final static-file and deployment capabilities available to the
+      // prerendered llms.txt route without coupling it to preset-specific paths.
+      if (state.dbPath && state.llmsTxtConfig?.markdownLinks) {
+        const availabilityFile = join(dirname(state.dbPath), MARKDOWN_LINK_AVAILABILITY_FILE)
+        const paths = await findOutputMarkdownPaths(
+          nitro.options.output.publicDir,
+          nitro.options.baseURL,
+          nitro.options.srcDir,
+          nitro.options.ignore,
+          nitro.options.publicAssets,
+        )
+        await writeFile(availabilityFile, JSON.stringify({
+          runtimeMarkdownAvailable: !nitro.options.static,
+          paths,
+        }), 'utf-8')
+      }
 
       // Only prerender llms.txt - llms-full.txt is already streamed
       const llmsStats = await prerenderRoute(nitro, '/llms.txt')
@@ -638,6 +718,7 @@ export function setupPrerenderHandler(
         for (const sitemap of ctx.sitemaps)
           await crawlSitemapContent(state, nuxt, nitro, sitemap.content)
 
+        await writeBuildData()
         await writeLlmsFiles()
         state.prerenderedRoutes.clear()
         if (state.db)
@@ -657,6 +738,7 @@ export function setupPrerenderHandler(
         if (sitemapContent)
           await crawlSitemapContent(state, nuxt, nitro, sitemapContent)
 
+        await writeBuildData()
         await writeLlmsFiles()
         state.prerenderedRoutes.clear()
         if (state.db)

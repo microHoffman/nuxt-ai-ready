@@ -37,9 +37,10 @@ describe('llms.txt runtime generation with sitemap', async () => {
 
     // Should have Pages section with sitemap URLs
     expect(llmsTxt).toContain('## Pages')
-    expect(llmsTxt).toContain('/about')
-    expect(llmsTxt).toContain('/docs/getting-started')
-    expect(llmsTxt).toContain('/docs/api')
+    expect(llmsTxt).toContain('[/about](/about)')
+    expect(llmsTxt).toContain('[/docs/getting-started](/docs/getting-started)')
+    expect(llmsTxt).toContain('[/docs/api](/docs/api)')
+    expect(llmsTxt).not.toContain('[/about](/about.md)')
   })
 
   it('llms.txt content is valid markdown format', async () => {
@@ -53,5 +54,12 @@ describe('llms.txt runtime generation with sitemap', async () => {
 
     // Should have sitemap/robots links with absolute URLs
     expect(llmsTxt).toMatch(RE_MD_ABS_LINK)
+  })
+
+  it('does not accumulate generated resource links across requests', async () => {
+    await $fetch('/llms.txt')
+    const llmsTxt = await $fetch('/llms.txt') as string
+
+    expect(llmsTxt.match(/\[robots\.txt\]/g)).toHaveLength(1)
   })
 })

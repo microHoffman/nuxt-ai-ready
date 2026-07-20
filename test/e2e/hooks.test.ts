@@ -43,10 +43,11 @@ describe('ai-ready hooks e2e', async () => {
       expect(llmsTxt).toBeTruthy()
       expect(typeof llmsTxt).toBe('string')
 
-      // Should contain the custom section added by the hook
-      expect(llmsTxt).toContain('## Custom Hook Section')
+      // Description-only sections belong in the heading-free preamble.
+      expect(llmsTxt).toContain('**Custom Hook Section:**')
+      expect(llmsTxt).not.toContain('## Custom Hook Section')
       expect(llmsTxt).toContain('This was added by a hook!')
-      expect(llmsTxt).toContain('(/docs/api)')
+      expect(llmsTxt).toContain('(/docs/api.md)')
     })
 
     it('should generate llms-full.txt with hook modifications', async () => {
@@ -55,12 +56,13 @@ describe('ai-ready hooks e2e', async () => {
       expect(typeof llmsFullTxt).toBe('string')
 
       // Should contain both llms-txt and page Markdown hook modifications
-      expect(llmsFullTxt).toContain('## Custom Hook Section')
+      expect(llmsFullTxt).toContain('**Custom Hook Section:**')
+      expect(llmsFullTxt).not.toContain('## Custom Hook Section')
       expect(llmsFullTxt).toContain('This was added by a hook!')
       expect(llmsFullTxt).toContain('Custom Hook Section (Full)')
       expect(llmsFullTxt).toContain('Build-time Markdown hook was here.')
-      expect(llmsFullTxt).not.toContain('### API Reference - Docs')
-      expect(llmsFullTxt).not.toContain('Source: /docs/api')
+      expect(llmsFullTxt).not.toContain('- **Page:** API Reference - Docs')
+      expect(llmsFullTxt).not.toContain('- **Source:** /docs/api')
     })
   })
 })

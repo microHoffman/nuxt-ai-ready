@@ -283,11 +283,11 @@ export interface LlmsTxtLink {
 export interface LlmsTxtSection {
   /** The title of the section */
   title: string
-  /** The description of the section (can be array for multiple paragraphs) */
+  /** Description rendered in the heading-free preamble before file-list sections (can be array for multiple paragraphs) */
   description?: string | string[]
   /** The links of the section */
   links?: LlmsTxtLink[]
-  /** Mark section as optional per llms.txt spec. Optional sections appear under `## Optional` and LLMs may skip them with shorter context windows. */
+  /** Mark links as optional per llms.txt spec. Links from all optional sections are flattened under `## Optional`. */
   optional?: boolean
 }
 
@@ -295,9 +295,16 @@ export interface LlmsTxtSection {
  * Structured llms.txt configuration
  */
 export interface LlmsTxtConfig {
+  /**
+   * Rewrite automatically generated page links to their Markdown representation
+   * when the final static output contains the file or the deployment retains
+   * the runtime Markdown handler.
+   * @default false
+   */
+  markdownLinks?: boolean
   /** The sections of the documentation */
   sections?: LlmsTxtSection[]
-  /** Notes section (always appears at the end) */
+  /** Additional heading-free preamble notes rendered before file-list sections */
   notes?: string | string[]
 }
 
